@@ -11,7 +11,6 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
 $baslangic = $_GET['baslangic'] ?? date('Y-m-01');
 $bitis = $_GET['bitis'] ?? date('Y-m-t');
 
-// Hızlı Filtre Butonları İçin Tarih Ayarları
 $bugun = date('Y-m-d');
 $son_hafta = date('Y-m-d', strtotime('-7 days'));
 $bu_ay = date('Y-m-01');
@@ -36,7 +35,7 @@ $stmt->execute([$baslangic, $bitis]);
 $rapor_kanal_kaynak = $stmt->fetchAll();
 
 // 3. PERSONEL PERFORMANS VE DÖNÜŞÜM RAPORU
-$sql_personel = "SELECT u.username, s.sube_adi, 
+$sql_personel = "SELECT u.username, u.ad_soyad, s.sube_adi, 
         COUNT(a.id) as toplam_gorusme,
         SUM(CASE WHEN a.sonuc = 'KAYIT OLDU' THEN 1 ELSE 0 END) as kayit_olan,
         SUM(CASE WHEN a.iletisim_kanali = 'Telefon' THEN 1 ELSE 0 END) as telefon_sayi,
@@ -44,8 +43,8 @@ $sql_personel = "SELECT u.username, s.sube_adi,
         FROM crm_users u
         LEFT JOIN subeler s ON u.sube_id = s.id
         LEFT JOIN adaylar a ON s.id = a.sube_id AND a.kayit_tarihi BETWEEN ? AND ?
-        WHERE u.role = 'user'
-        GROUP BY u.id, u.username, s.sube_adi
+        WHERE u.role = 'user' AND u.active = 1
+        GROUP BY u.id, u.username, u.ad_soyad, s.sube_adi
         ORDER BY kayit_olan DESC, toplam_gorusme DESC";
 $stmt = $db->prepare($sql_personel);
 $stmt->execute([$baslangic, $bitis]);
@@ -61,6 +60,49 @@ $sql_sonuc = "SELECT sonuc, COUNT(id) as sayi FROM adaylar WHERE kayit_tarihi BE
 $stmt = $db->prepare($sql_sonuc);
 $stmt->execute([$baslangic, $bitis]);
 $rapor_sonuc = $stmt->fetchAll();
+
+// 5. PERSONEL SON GİRİŞ TARİHLERİ VE KANAL TAKİBİ (HATASIZ SÜRÜM)
+$personel_takip = [];
+$stmt_p = $db->query("SELECT id, username, ad_soyad, sube_id FROM crm_users WHERE role = 'user' AND active = 1");
+$aktif_personeller = $stmt_p->fetchAll();
+
+foreach ($aktif_personeller as $p) {
+    $sube_adi = 'Atanmamış';
+    if ($p['sube_id']) {
+        $stmt_s = $db->prepare("SELECT sube_adi FROM subeler WHERE id = ?");
+        $stmt_s->execute([$p['sube_id']]);
+        $sube_adi = $stmt_s->fetchColumn() ?: 'Atanmamış';
+    }
+
+    $stmt_tel = $db->prepare("SELECT MAX(kayit_tarihi) FROM adaylar WHERE olusturan_kullanici_id = ? AND iletisim_kanali = 'Telefon'");
+    $stmt_tel->execute([$p['id']]);
+    $son_telefon = $stmt_tel->fetchColumn();
+
+    $stmt_wa = $db->prepare("SELECT MAX(kayit_tarihi) FROM adaylar WHERE olusturan_kullanici_id = ? AND iletisim_kanali = 'WhatsApp'");
+    $stmt_wa->execute([$p['id']]);
+    $son_whatsapp = $stmt_wa->fetchColumn();
+
+    $stmt_sag = $db->prepare("SELECT MAX(created_at) FROM saglik_raporlari WHERE olusturan_kullanici_id = ?");
+    $stmt_sag->execute([$p['id']]);
+    $son_saglik = $stmt_sag->fetchColumn();
+
+    $personel_takip[] = [
+        'username' => $p['username'],
+        'ad_soyad' => $p['ad_soyad'],
+        'sube_adi' => $sube_adi,
+        'son_telefon' => $son_telefon,
+        'son_whatsapp' => $son_whatsapp,
+        'son_saglik' => $son_saglik
+    ];
+}
+    // Gün farkı hesaplama fonksiyonu (Döngü dışında olmalı)
+function gunFarki($tarih, $bugun) {
+    if (empty($tarih)) return null;
+    $t = new DateTime($tarih);
+    $diff = $bugun->diff($t);
+    return $diff->days;
+}
+
 ?>
 <!DOCTYPE html>
 <html lang="tr">
@@ -82,7 +124,6 @@ $rapor_sonuc = $stmt->fetchAll();
         .bg-telefon { background-color: #e0f2fe; color: #0369a1; font-weight: bold; }
         .bg-whatsapp { background-color: #dcfce7; color: #15803d; font-weight: bold; }
 
-        /* PDF / YAZDIRMA İÇİN ÖZEL AYARLAR */
         @media print {
             body { background-color: white !important; }
             .navbar, .no-print, .btn { display: none !important; }
@@ -125,7 +166,10 @@ $rapor_sonuc = $stmt->fetchAll();
                         <button type="submit" class="btn btn-primary w-100 fw-bold"><i class="fas fa-filter me-1"></i> Filtrele</button>
                     </div>
                     <div class="col-md-3">
-                        <button type="button" onclick="window.print()" class="btn btn-danger w-100 fw-bold"><i class="fas fa-file-pdf me-1"></i> PDF Olarak İndir</button>
+                        <div class="d-flex gap-1">
+                            <button type="button" onclick="window.print()" class="btn btn-danger w-50 fw-bold"><i class="fas fa-file-pdf"></i> PDF</button>
+                            <a href="excel_indir.php?kanal=Telefon&baslangic=<?= $baslangic ?>&bitis=<?= $bitis ?>" class="btn btn-success w-50 fw-bold"><i class="fas fa-file-excel"></i> Excel</a>
+                        </div>
                     </div>
                     
                     <div class="col-12 mt-2 d-flex gap-2 justify-content-end">
@@ -176,10 +220,7 @@ $rapor_sonuc = $stmt->fetchAll();
                     <div class="card-body p-0">
                         <table class="table table-hover mb-0 text-center align-middle">
                             <thead class="table-light">
-                                <tr>
-                                    <th>Kaynak</th>
-                                    <th>Görüşme Sayısı</th>
-                                </tr>
+                                <tr><th>Kaynak</th><th>Görüşme Sayısı</th></tr>
                             </thead>
                             <tbody>
                                 <?php 
@@ -195,10 +236,7 @@ $rapor_sonuc = $stmt->fetchAll();
                                 <?php endif; endforeach; ?>
                             </tbody>
                             <tfoot class="table-secondary fw-bold">
-                                <tr>
-                                    <td>TOPLAM TELEFON</td>
-                                    <td class="text-primary"><?= $telefon_toplam ?></td>
-                                </tr>
+                                <tr><td>TOPLAM TELEFON</td><td class="text-primary"><?= $telefon_toplam ?></td></tr>
                             </tfoot>
                         </table>
                     </div>
@@ -211,10 +249,7 @@ $rapor_sonuc = $stmt->fetchAll();
                     <div class="card-body p-0">
                         <table class="table table-hover mb-0 text-center align-middle">
                             <thead class="table-light">
-                                <tr>
-                                    <th>Kaynak</th>
-                                    <th>Görüşme Sayısı</th>
-                                </tr>
+                                <tr><th>Kaynak</th><th>Görüşme Sayısı</th></tr>
                             </thead>
                             <tbody>
                                 <?php 
@@ -230,10 +265,7 @@ $rapor_sonuc = $stmt->fetchAll();
                                 <?php endif; endforeach; ?>
                             </tbody>
                             <tfoot class="table-secondary fw-bold">
-                                <tr>
-                                    <td>TOPLAM WHATSAPP</td>
-                                    <td class="text-success"><?= $wa_toplam ?></td>
-                                </tr>
+                                <tr><td>TOPLAM WHATSAPP</td><td class="text-success"><?= $wa_toplam ?></td></tr>
                             </tfoot>
                         </table>
                     </div>
@@ -266,7 +298,7 @@ $rapor_sonuc = $stmt->fetchAll();
                                     $p_oran = ($p['toplam_gorusme'] > 0) ? round(($p['kayit_olan'] / $p['toplam_gorusme']) * 100, 1) : 0;
                                 ?>
                                 <tr>
-                                    <td class="fw-bold"><?= htmlspecialchars($p['username']) ?></td>
+                                    <td class="fw-bold"><?= htmlspecialchars($p['ad_soyad'] ?: $p['username']) ?></td>
                                     <td><?= htmlspecialchars($p['sube_adi'] ?? 'Atanmamış') ?></td>
                                     <td class="bg-telefon"><?= $p['telefon_sayi'] ?></td>
                                     <td class="bg-whatsapp"><?= $p['whatsapp_sayi'] ?></td>
@@ -276,6 +308,91 @@ $rapor_sonuc = $stmt->fetchAll();
                                         <div class="progress" style="height: 20px;">
                                             <div class="progress-bar bg-success fw-bold" role="progressbar" style="width: <?= $p_oran ?>%;" aria-valuenow="<?= $p_oran ?>" aria-valuemin="0" aria-valuemax="100">%<?= $p_oran ?></div>
                                         </div>
+                                    </td>
+                                </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- PERSONEL KANAL TAKİBİ VE UYARILAR (YENİ EKLENEN) -->
+        <div class="row mb-4">
+            <div class="col-12">
+                <div class="card border-0 shadow-sm">
+                    <div class="card-header bg-dark text-white fw-bold d-flex justify-content-between align-items-center">
+                        <span><i class="fas fa-clock me-1"></i> Personel Giriş Takibi (Son Veri Giriş Tarihleri)</span>
+                        <span class="badge bg-danger">3 Günden Fazla Veri Girmeyenler Kırmızı!</span>
+                    </div>
+                    <div class="card-body p-0">
+                        <table class="table table-bordered table-hover mb-0 text-center align-middle">
+                            <thead class="table-light">
+                                <tr>
+                                    <th>Personel Adı</th>
+                                    <th>Şube</th>
+                                    <th>Son Telefon Kaydı</th>
+                                    <th>Son WhatsApp Kaydı</th>
+                                    <th>Son Sağlık Raporu</th>
+                                    <th>Durum / Uyarı</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php 
+                                $bugun_takip = new DateTime();
+                                
+                                foreach ($personel_takip as $pt): 
+
+                                    $gun_telefon = gunFarki($pt['son_telefon'], $bugun_takip);
+                                    $gun_whatsapp = gunFarki($pt['son_whatsapp'], $bugun_takip);
+                                    $gun_saglik = gunFarki($pt['son_saglik'], $bugun_takip);
+
+                                    $uyari = false;
+                                    if ($gun_telefon === null || $gun_telefon > 3) $uyari = true;
+                                    if ($gun_whatsapp === null || $gun_whatsapp > 3) $uyari = true;
+                                    if ($gun_saglik === null || $gun_saglik > 3) $uyari = true;
+                                ?>
+                                <tr>
+                                    <td class="fw-bold text-start"><?= htmlspecialchars($pt['ad_soyad'] ?: $pt['username']) ?></td>
+                                    <td><?= htmlspecialchars($pt['sube_adi'] ?? 'Atanmamış') ?></td>
+                                    
+                                    <!-- TELEFON -->
+                                    <td class="<?= ($gun_telefon === null || $gun_telefon > 3) ? 'bg-danger text-white fw-bold' : '' ?>">
+                                        <?php if($pt['son_telefon']): ?>
+                                            <?= date('d.m.Y', strtotime($pt['son_telefon'])) ?> 
+                                            <br><small>(<?= $gun_telefon ?> gün önce)</small>
+                                        <?php else: ?>
+                                            <span class="text-dark">Hiç Girmemiş</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    
+                                    <!-- WHATSAPP -->
+                                    <td class="<?= ($gun_whatsapp === null || $gun_whatsapp > 3) ? 'bg-danger text-white fw-bold' : '' ?>">
+                                        <?php if($pt['son_whatsapp']): ?>
+                                            <?= date('d.m.Y', strtotime($pt['son_whatsapp'])) ?> 
+                                            <br><small>(<?= $gun_whatsapp ?> gün önce)</small>
+                                        <?php else: ?>
+                                            <span class="text-dark">Hiç Girmemiş</span>
+                                        <?php endif; ?>
+                                    </td>
+
+                                    <!-- SAĞLIK RAPORU -->
+                                    <td class="<?= ($gun_saglik === null || $gun_saglik > 3) ? 'bg-danger text-white fw-bold' : '' ?>">
+                                        <?php if($pt['son_saglik']): ?>
+                                            <?= date('d.m.Y H:i', strtotime($pt['son_saglik'])) ?> 
+                                            <br><small>(<?= $gun_saglik ?> gün önce)</small>
+                                        <?php else: ?>
+                                            <span class="text-dark">Hiç Girmemiş</span>
+                                        <?php endif; ?>
+                                    </td>
+
+                                    <td>
+                                        <?php if($uyari): ?>
+                                            <span class="badge bg-danger w-100 py-2"><i class="fas fa-exclamation-triangle me-1"></i> Takip Edilmeli!</span>
+                                        <?php else: ?>
+                                            <span class="badge bg-success w-100 py-2"><i class="fas fa-check-circle me-1"></i> Aktif Çalışıyor</span>
+                                        <?php endif; ?>
                                     </td>
                                 </tr>
                                 <?php endforeach; ?>
@@ -320,7 +437,7 @@ $rapor_sonuc = $stmt->fetchAll();
         
         const renkler = ['#3b82f6', '#10b981', '#f59e0b', '#6366f1', '#64748b', '#0ea5e9', '#8b5cf6', '#14b8a6'];
 
-        // 1. KAYNAK GRAFİĞİ
+        // KAYNAK GRAFİĞİ
         new Chart(document.getElementById('kaynakGrafik'), {
             type: 'doughnut',
             data: {
@@ -330,10 +447,11 @@ $rapor_sonuc = $stmt->fetchAll();
             options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right' }, datalabels: { color: '#fff', font: { weight: 'bold', size: 14 }, formatter: (value) => value } } }
         });
 
-        // 2. SONUÇ GRAFİĞİ (RENKLER SABİTLENDİ)
+        // SONUÇ GRAFİĞİ (Özel Renkler)
         const sonucRenkleri = sonucData.map(item => {
             if (item.sonuc === 'KAYIT OLDU') return '#10b981'; // Yeşil
             if (item.sonuc === 'KAYIT KAPANDI') return '#ef4444'; // Kırmızı
+            if (item.sonuc === 'POTANSİYEL KAYIT') return '#3b82f6'; // Mavi (Eski kayıtlar için)
             if (item.sonuc === 'TEKRAR ARA') return '#f59e0b'; // Sarı
             return '#64748b';
         });
